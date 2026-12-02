@@ -6,8 +6,9 @@ that take the buffer into account. Recurring bookings run daily or weekly until 
 report the outcome of every occurrence. Cancellation and changes are allowed until a cut-off. A
 search finds free slots by resource type, date and duration.
 
-Backend only: a .NET 10 minimal API with EF Core and SQLite, split into Domain, Application,
-Infrastructure and Api projects, with xUnit unit and integration tests.
+Backend only: a TypeScript HTTP API on Node.js with Fastify, Drizzle ORM and SQLite
+(better-sqlite3), split into domain, application, infrastructure and api layers, with Vitest
+unit and integration tests.
 
 ## What is built
 
@@ -82,12 +83,15 @@ Infrastructure and Api projects, with xUnit unit and integration tests.
   hours), the actor (from the `X-Actor` header) and the time. Status changes are summarised as
   "Status changed from X to Y".
 - **Domain events**: `BookingCreated`, `BookingCancelled` and `BookingConflictRejected`, the
-  last with the clashing bookings. They are dispatched after the transaction commits to any
-  registered `IDomainEventHandler<TEvent>`. No handlers are registered yet; they are the hook
+  last with the clashing bookings. They are published after the transaction commits to any
+  handler registered on the event dispatcher. No handlers are registered yet; they are the hook
   for the features below.
 - **Lists**: every list endpoint supports filters plus `page` and `pageSize` (max 100). Each
   returns `items`, `page`, `pageSize`, `totalCount`, `totalPages`, `hasPreviousPage` and
   `hasNextPage`.
+- **Concurrency**: every write runs in one SQLite transaction that takes the write lock before it
+  reads, so the clash check and the booking it allows cannot be split by another request. Every
+  record also has a version number, and saving a stale copy returns `409 Conflict`.
 - **Seed data** covering each case above. The bookings are made as of 14 days ago, so that today
   the seed contains:
   - a past booking;
@@ -119,39 +123,41 @@ entries and bookings.
 
 ## Requirements
 
-- .NET 10 SDK (10.0.100 or later)
+- Node.js 22 or later, with npm
 
 ## Build, run and test
 
 From the repository root:
 
 ```bash
-dotnet build
-dotnet test
-dotnet run --project src/BookWise.Api --launch-profile http
+npm install
+npm run build
+npm test
+npm start
 ```
 
-The API listens on `http://localhost:5085`. On start-up it:
+`npm test` runs the unit and integration tests; `npm run test:unit` and
+`npm run test:integration` run one group, and `npm run typecheck` checks the types of the
+source and the tests. `npm run dev` starts the API from the TypeScript sources without a build.
 
-- applies the EF Core migrations to a SQLite file named `bookwise.db`, created in
-  `src/BookWise.Api` when started with `dotnet run`;
-- loads the seed data if the database is empty, with dates relative to today.
+The API listens on `http://localhost:5085`. On start-up it applies the migrations in `drizzle/`
+to a SQLite file named `bookwise.db` in the current folder, then loads the seed data if the
+database is empty, with dates relative to today. Delete the file to start over.
 
-Delete the file to start over. The OpenAPI document is at `http://localhost:5085/openapi/v1.json`.
+Settings are read from environment variables:
 
-Settings in `src/BookWise.Api/appsettings.json`:
-
-| Setting | Default | Meaning |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `ConnectionStrings:BookWise` | `Data Source=bookwise.db` | SQLite database file |
-| `Database:ApplyMigrations` | `true` | Apply migrations on start-up |
-| `Database:SeedSampleData` | `true` | Load sample data into an empty database |
+| `PORT` | `5085` | Port to listen on |
+| `HOST` | `127.0.0.1` | Address to listen on |
+| `DATABASE_PATH` | `bookwise.db` | SQLite database file |
+| `SEED_SAMPLE_DATA` | `true` | Load sample data into an empty database |
+| `LOG_LEVEL` | `info` | Log level (`fatal`, `error`, `warn`, `info`, `debug`) |
 
-To add a migration after changing the model:
+To add a migration after changing `src/infrastructure/persistence/schema.ts`:
 
 ```bash
-dotnet tool restore
-dotnet ef migrations add <Name> -p src/BookWise.Infrastructure -s src/BookWise.Api -o Persistence/Migrations
+npm run db:generate
 ```
 
 ## Example requests
@@ -226,10 +232,10 @@ curl "http://localhost:5085/api/audit?entityType=Booking&entityId=7"
 | GET | `/api/conflicts/{id}` | One turned-down request |
 | GET | `/api/audit` | Audit entries (`entityType`, `entityId`, `action`, `actor`, `from`, `to`, paging) |
 
-Errors use problem details:
+Errors use problem details (`application/problem+json`):
 
-- `400` for invalid input, with field errors, and for unreadable bodies or query values.
-- `404` for unknown records.
+- `400` for invalid input, with field errors, and for unreadable bodies.
+- `404` for unknown records and routes.
 - `409` for clashes and invalid status changes, with a `code`, and for duplicates and stale
   updates.
   - A clash adds `conflicts` and the `rejectionId` of the recorded request.
@@ -241,13 +247,14 @@ Errors use problem details:
 
 ```
 src/
-  BookWise.Domain          Resources, bookings, series, slot rules, conflict detection, free slot calculation
-  BookWise.Application     Use cases, validation, paging, retries, DTOs
-  BookWise.Infrastructure  EF Core context, audit trail, event dispatch, migrations, seed data
-  BookWise.Api             Minimal API endpoints and error mapping
-tests/
-  BookWise.UnitTests         Domain and validation rules, no database
-  BookWise.IntegrationTests  The HTTP API against a real SQLite database, including concurrent requests
+  domain/          Resources, bookings, series, slot rules, conflict detection, free slot calculation
+  application/     Use cases, request validation, paging, DTOs, repository ports
+  infrastructure/  Drizzle schema and repositories, change tracking with audit, events, seed data
+  api/             Fastify routes, error mapping, settings, server start-up
+drizzle/           Generated SQL migrations
+test/
+  unit/            Domain and validation rules, no database
+  integration/     The HTTP API against an in-memory SQLite database, including concurrent requests
 ```
 
 Calculation and rule logic lives in plain classes without database access:
@@ -256,8 +263,8 @@ Calculation and rule logic lives in plain classes without database access:
 - `RecurrenceRule` and `SeriesPlanner`, which plan a series occurrence by occurrence;
 - `CancellationPolicy` and the status transition tables.
 
-Endpoints only bind the request and call an application service. Times come from `TimeProvider`,
-so tests use a fake clock.
+Routes only read the request and call an application service. Times come from a `Clock`, so
+tests use a manual clock.
 
 ## License
 
